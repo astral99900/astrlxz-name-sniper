@@ -28,15 +28,17 @@
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
 #endif
 
-// ---------- palette (matches the web version) ----------
-#define COL_BG         RGB(11, 10, 16)
-#define COL_PANEL      RGB(18, 16, 24)
-#define COL_PURPLE     RGB(167, 139, 250)
-#define COL_PURPLE_BR  RGB(196, 181, 253)
-#define COL_TEXT       RGB(234, 230, 247)
-#define COL_MUTED      RGB(141, 133, 166)
-#define COL_SELECTED   RGB(36, 28, 56)
-#define COL_ACCENT     RGB(109, 40, 217)
+// ---------- palette ----------
+// Black and simple. Purple is used in exactly one place: the title word
+// "astrlxz". Everything else is black, dark gray, white or light gray.
+#define COL_BG         RGB(8, 8, 8)
+#define COL_PANEL      RGB(20, 20, 20)
+#define COL_PURPLE     RGB(167, 139, 250)   // title word only
+#define COL_TEXT       RGB(230, 230, 230)
+#define COL_MUTED      RGB(150, 150, 150)
+#define COL_SELECTED   RGB(42, 42, 42)
+#define COL_ACCENT     RGB(32, 32, 32)
+#define COL_LINE       RGB(210, 210, 210)
 #define COL_ERROR      RGB(248, 113, 113)
 
 // ---------- control IDs ----------
@@ -82,10 +84,18 @@ static HWND g_hLabelCount, g_hCountEdit, g_hErrorStatic, g_hGenerateBtn;
 static HWND g_hLabelResults, g_hStatsStatic, g_hResultsList;
 
 static HFONT g_fontTitle, g_fontSub, g_fontBody, g_fontBold;
-static HBRUSH g_brushBg, g_brushPanel, g_brushSelected, g_brushAccent, g_brushAccentLine;
+static HBRUSH g_brushBg, g_brushPanel, g_brushSelected, g_brushAccent, g_brushLine;
 
 static std::unordered_set<std::wstring> g_seenAll; // every string ever generated this run
 static size_t g_totalGenerated = 0;
+
+// reveal-in-order state: results are computed all at once, then added to
+// the results listbox one line at a time on a timer, instead of dumping
+// the whole batch in at once.
+#define TIMER_REVEAL 1
+#define REVEAL_DELAY_MS 90
+static std::vector<std::wstring> g_pendingResults;
+static size_t g_revealIndex = 0;
 
 // ---------- generation logic ----------
 static unsigned long long PoolSize(int length, bool isChars) {
@@ -133,7 +143,7 @@ static GenResult GenerateUnique(int count, int length, bool isChars) {
 }
 
 // ---------- UI logic ----------
-static void OnGenerate(HWND /*hwnd*/) {
+static void OnGenerate(HWND hwnd) {
     int selIndex = (int)SendMessageW(g_hOptionsList, LB_GETCURSEL, 0, 0);
     if (selIndex == LB_ERR) selIndex = 0;
     const OptionDef& opt = g_options[selIndex];
@@ -172,12 +182,15 @@ static void OnGenerate(HWND /*hwnd*/) {
     }
     SetWindowTextW(g_hErrorStatic, errText.c_str());
 
+    // Stop any reveal still in progress from a previous click, clear the
+    // list, then queue the new batch to appear one line at a time.
+    KillTimer(hwnd, TIMER_REVEAL);
     SendMessageW(g_hResultsList, LB_RESETCONTENT, 0, 0);
     g_totalGenerated += gr.items.size();
-    for (size_t i = 0; i < gr.items.size(); i++) {
-        wchar_t line[64];
-        swprintf(line, 64, L"%3zu.  %s", i + 1, gr.items[i].c_str());
-        SendMessageW(g_hResultsList, LB_ADDSTRING, 0, (LPARAM)line);
+    g_pendingResults = std::move(gr.items);
+    g_revealIndex = 0;
+    if (!g_pendingResults.empty()) {
+        SetTimer(hwnd, TIMER_REVEAL, REVEAL_DELAY_MS, nullptr);
     }
 
     wchar_t stats[96];
@@ -211,7 +224,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             hwnd, (HMENU)ID_TITLE, hInst, nullptr);
         SendMessageW(g_hTitle, WM_SETFONT, (WPARAM)g_fontTitle, TRUE);
 
-        g_hSubtitle = CreateWindowExW(0, L"STATIC", L"checker  \u00B7  generator  \u00B7  no repeats",
+        g_hSubtitle = CreateWindowExW(0, L"STATIC", L"checker  \u00B7  generator",
             WS_CHILD | WS_VISIBLE | SS_LEFT, x, 58, w, 20,
             hwnd, (HMENU)ID_SUBTITLE, hInst, nullptr);
         SendMessageW(g_hSubtitle, WM_SETFONT, (WPARAM)g_fontSub, TRUE);
@@ -280,6 +293,21 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         break;
     }
 
+    case WM_TIMER: {
+        if (wParam == TIMER_REVEAL) {
+            if (g_revealIndex < g_pendingResults.size()) {
+                wchar_t line[64];
+                swprintf(line, 64, L"%3zu.  %s", g_revealIndex + 1, g_pendingResults[g_revealIndex].c_str());
+                SendMessageW(g_hResultsList, LB_ADDSTRING, 0, (LPARAM)line);
+                g_revealIndex++;
+            }
+            if (g_revealIndex >= g_pendingResults.size()) {
+                KillTimer(hwnd, TIMER_REVEAL);
+            }
+        }
+        return 0;
+    }
+
     case WM_MEASUREITEM: {
         MEASUREITEMSTRUCT* mis = (MEASUREITEMSTRUCT*)lParam;
         if (mis->CtlID == ID_OPTIONS_LIST) {
@@ -303,11 +331,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (selected) {
                 RECT accentRect = dis->rcItem;
                 accentRect.right = accentRect.left + 3;
-                FillRect(dis->hDC, &accentRect, g_brushAccentLine);
+                FillRect(dis->hDC, &accentRect, g_brushLine);
             }
 
             SetBkMode(dis->hDC, TRANSPARENT);
-            SetTextColor(dis->hDC, selected ? COL_PURPLE_BR : COL_TEXT);
+            SetTextColor(dis->hDC, COL_TEXT);
             SelectObject(dis->hDC, g_fontBody);
 
             RECT textRect = dis->rcItem;
@@ -318,6 +346,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         if (dis->CtlID == ID_GENERATE_BTN) {
             FillRect(dis->hDC, &dis->rcItem, g_brushAccent);
+            FrameRect(dis->hDC, &dis->rcItem, g_brushLine);
             SetBkMode(dis->hDC, TRANSPARENT);
             SetTextColor(dis->hDC, RGB(255, 255, 255));
             SelectObject(dis->hDC, g_fontBold);
@@ -334,7 +363,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         int id = GetDlgCtrlID(hCtl);
         SetBkMode(hdc, TRANSPARENT);
         switch (id) {
-            case ID_TITLE:        SetTextColor(hdc, COL_PURPLE_BR); break;
+            case ID_TITLE:        SetTextColor(hdc, COL_PURPLE); break;
             case ID_ERROR_STATIC: SetTextColor(hdc, COL_ERROR);     break;
             case ID_STATS_STATIC: SetTextColor(hdc, COL_TEXT);      break;
             default:               SetTextColor(hdc, COL_MUTED);     break;
@@ -363,6 +392,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
 
     case WM_DESTROY:
+        KillTimer(hwnd, TIMER_REVEAL);
         if (g_fontTitle) DeleteObject(g_fontTitle);
         if (g_fontSub)   DeleteObject(g_fontSub);
         if (g_fontBody)  DeleteObject(g_fontBody);
@@ -379,7 +409,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     g_brushPanel        = CreateSolidBrush(COL_PANEL);
     g_brushSelected      = CreateSolidBrush(COL_SELECTED);
     g_brushAccent        = CreateSolidBrush(COL_ACCENT);
-    g_brushAccentLine    = CreateSolidBrush(COL_PURPLE);
+    g_brushLine          = CreateSolidBrush(COL_LINE);
 
     const wchar_t CLASS_NAME[] = L"AstrlxzCheckerWndClass";
 
@@ -422,7 +452,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     DeleteObject(g_brushPanel);
     DeleteObject(g_brushSelected);
     DeleteObject(g_brushAccent);
-    DeleteObject(g_brushAccentLine);
+    DeleteObject(g_brushLine);
 
     return (int)msg.wParam;
 }
